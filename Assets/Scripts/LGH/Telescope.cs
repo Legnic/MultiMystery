@@ -4,8 +4,9 @@ using UnityEngine.InputSystem;
 
 namespace LGH
 {
-    // Brass telescope by the library window. Look at it and press E to look through it:
-    // the eyepiece view is split into four quadrants (I-IV) and each quadrant shows its own group of stars.
+    // Brass telescope by the library window. Look at it and press E to look through it.
+    // The eyepiece (ring + cross) stays put; behind it lies a 2x2 sky map (I top right, II top left, III bottom left, IV bottom right).
+    // Moving the mouse pans the sky. One map cell is exactly as big as the eyepiece circle, so centring a cell shows that hint filling the scope.
     // E / Q / Esc puts it down again. Each player sees it on their own screen (nothing is synced).
     // The star groups are set in the Inspector (positions 0..1 inside the quadrant, lines = pairs of star numbers).
     public class Telescope : MonoBehaviour, IWorldInteractable
@@ -23,8 +24,10 @@ namespace LGH
 
         [Tooltip("Quadrants in order I (top right), II (top left), III (bottom left), IV (bottom right).")]
         public StarQuadrant[] quadrants = DefaultQuadrants();
-        [Tooltip("Faint background stars scattered over the whole view.")]
+        [Tooltip("Faint background stars: how many are visible in one eyepiece view (the whole map has about 4x as many).")]
         public int backgroundStars = 420;
+        [Tooltip("How far the sky moves per mouse movement (1 = moving the mouse one screen height pans about one eyepiece width).")]
+        public float panSpeed = 1.4f;
         public int seed = 1887;
         public string prompt = "[E] 망원경 들여다보기";
         [Tooltip("Eyepiece frame image (brass ring + cross). Empty = draw the built-in red cross instead.")]
@@ -39,8 +42,11 @@ namespace LGH
 
         FirstPersonController lockedMove;
         int openedFrame;
-        Texture2D sky, glow;
+        Texture2D sky, glow, mask;
         GUIStyle labelStyle, hintStyle;
+        // Centre of the eyepiece on the sky map, in map cells (map spans -1..1, cell centres are at +-0.5; +y is down).
+        Vector2 view;
+        const float MapMargin = 0.16f;   // star groups are kept this far inside their cell so a whole group fits the round eyepiece
 
         public bool CanInteract { get { return Current == null || Current == this; } }
         public string InteractPrompt { get { return Current == this ? "[E] 망원경에서 눈 떼기" : prompt; } }
@@ -51,6 +57,7 @@ namespace LGH
             if (Current != null) return;
             Current = this;
             openedFrame = Time.frameCount;
+            view = Vector2.zero;
             if (LghSfx.Bank != null) LghSfx.Local(LghSfx.Bank.telescope, 0.8f);
             lockedMove = interactor != null ? interactor.GetComponent<FirstPersonController>() : null;
             if (lockedMove != null) lockedMove.enabled = false;
@@ -70,7 +77,13 @@ namespace LGH
             if (Current != this) return;
             var kb = Keyboard.current;
             if (kb == null) return;
-            if (kb.qKey.wasPressedThisFrame || kb.escapeKey.wasPressedThisFrame) Close();
+            if (kb.qKey.wasPressedThisFrame || kb.escapeKey.wasPressedThisFrame) { Close(); return; }
+
+            var mouse = Mouse.current;
+            if (mouse == null) return;
+            Vector2 d = mouse.delta.ReadValue() / Mathf.Min(Screen.width, Screen.height) * panSpeed;
+            // mouse up = look up = the eyepiece moves up on the map (screen y points down)
+            view = new Vector2(Mathf.Clamp(view.x + d.x, -0.5f, 0.5f), Mathf.Clamp(view.y - d.y, -0.5f, 0.5f));
         }
 
         // ---------------- drawing ----------------
@@ -112,7 +125,17 @@ namespace LGH
             float S = Mathf.Min(w, h) * (useTex ? 0.76f : 0.9f);
             var c = new Vector2(w * 0.5f, h * 0.5f - (useTex ? 0f : 10f));
             var skyRect = new Rect(c.x - S * 0.5f, c.y - S * 0.5f, S, S);
-            GUI.DrawTexture(skyRect, sky);
+
+            if (labelStyle == null)
+            {
+                labelStyle = new GUIStyle(GUI.skin.label) { fontSize = 26, fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleCenter };
+                labelStyle.normal.textColor = reticleTexture != null ? new Color(0.93f, 0.78f, 0.5f, 0.9f) : new Color(0.95f, 0.55f, 0.42f, 0.85f);
+                hintStyle = new GUIStyle(GUI.skin.label) { fontSize = 16, alignment = TextAnchor.MiddleCenter };
+                hintStyle.normal.textColor = new Color(0.75f, 0.72f, 0.66f);
+            }
+
+            // sky map: 2x2 cells of S x S, panned so that 'view' is under the centre of the eyepiece
+            GUI.DrawTexture(new Rect(c.x - (view.x + 1f) * S, c.y - (view.y + 1f) * S, 2f * S, 2f * S), sky);
 
             // star groups
             float t = Time.unscaledTime;
@@ -120,8 +143,15 @@ namespace LGH
             {
                 var quad = quadrants[q];
                 if (quad == null || quad.stars == null) continue;
+                string label = !string.IsNullOrEmpty(quad.label) ? quad.label : new[] { "I", "II", "III", "IV" }[q];
+                var lp = ToScreen(q, new Vector2(0.1f, 0.1f), c, S);   // upper-left of the cell, clear of the cross hairs
+                GUI.Label(new Rect(lp.x - 40f, lp.y - 20f, 80f, 40f), label, labelStyle);
+                // scale the group (keeping its shape) so its longest side fills the cell's star area, whatever uv range was typed in
+                Vector2 lo = Vector2.one * float.MaxValue, hi = -lo;
+                foreach (var s in quad.stars) { lo = Vector2.Min(lo, s); hi = Vector2.Max(hi, s); }
+                float span = Mathf.Max(hi.x - lo.x, hi.y - lo.y, 0.01f);
                 var pts = new Vector2[quad.stars.Length];
-                for (int i = 0; i < pts.Length; i++) pts[i] = ToScreen(q, quad.stars[i], c, S);
+                for (int i = 0; i < pts.Length; i++) pts[i] = ToScreen(q, (quad.stars[i] - (lo + hi) * 0.5f) / span + Vector2.one * 0.5f, c, S);
                 if (quad.lines != null)
                     for (int i = 0; i + 1 < quad.lines.Length; i += 2)
                     {
@@ -138,6 +168,13 @@ namespace LGH
                     GUI.color = old;
                 }
             }
+
+            // the map is bigger than the eyepiece: black out everything outside the square, then the round vignette/rim mask on top
+            Fill(new Rect(0, 0, w, skyRect.y), Color.black);
+            Fill(new Rect(0, skyRect.yMax, w, h - skyRect.yMax), Color.black);
+            Fill(new Rect(0, skyRect.y, skyRect.x, S), Color.black);
+            Fill(new Rect(skyRect.xMax, skyRect.y, w - skyRect.xMax, S), Color.black);
+            GUI.DrawTexture(skyRect, mask);
 
             float R = S * 0.478f;
             if (useTex)
@@ -180,60 +217,58 @@ namespace LGH
             }
             }
 
-            // quadrant numbers
-            if (labelStyle == null)
-            {
-                labelStyle = new GUIStyle(GUI.skin.label) { fontSize = 26, fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleCenter };
-                labelStyle.normal.textColor = reticleTexture != null ? new Color(0.93f, 0.78f, 0.5f, 0.9f) : new Color(0.95f, 0.55f, 0.42f, 0.85f);
-                hintStyle = new GUIStyle(GUI.skin.label) { fontSize = 16, alignment = TextAnchor.MiddleCenter };
-                hintStyle.normal.textColor = new Color(0.75f, 0.72f, 0.66f);
-            }
-            float L = R * 0.62f;
-            Vector2[] lp = { new Vector2(c.x + L, c.y - L), new Vector2(c.x - L, c.y - L), new Vector2(c.x - L, c.y + L), new Vector2(c.x + L, c.y + L) };
-            for (int q = 0; q < 4 && q < quadrants.Length; q++)
-            {
-                string label = quadrants[q] != null && !string.IsNullOrEmpty(quadrants[q].label) ? quadrants[q].label : new[] { "I", "II", "III", "IV" }[q];
-                GUI.Label(new Rect(lp[q].x - 40f, lp[q].y - 20f, 80f, 40f), label, labelStyle);
-            }
-            GUI.Label(new Rect(0, h - 40f, w, 28f), "[E] / [Q] 망원경에서 눈 떼기", hintStyle);
+            GUI.Label(new Rect(0, h - 40f, w, 28f), "마우스를 움직여 별자리를 살펴본다   [E] / [Q] 망원경에서 눈 떼기", hintStyle);
         }
 
-        // quadrant q (I top-right, II top-left, III bottom-left, IV bottom-right), uv 0..1 inside it
-        static Vector2 ToScreen(int q, Vector2 uv, Vector2 c, float S)
+        // quadrant q (I top-right, II top-left, III bottom-left, IV bottom-right), uv 0..1 inside its map cell -> screen position
+        Vector2 ToScreen(int q, Vector2 uv, Vector2 c, float S)
         {
-            float a = S * 0.06f, span = S * 0.27f;   // gap from the cross lines, size of the star area
-            float u = Mathf.Clamp01(uv.x), v = Mathf.Clamp01(uv.y);
-            bool right = q == 0 || q == 3, top = q == 0 || q == 1;
-            float px = right ? c.x + a + u * span : c.x - a - (1f - u) * span;
-            float py = top ? c.y - a - (1f - v) * span : c.y + a + v * span;
-            return new Vector2(px, py);
+            float cx = (q == 0 || q == 3) ? 0.5f : -0.5f, cy = (q == 0 || q == 1) ? -0.5f : 0.5f;
+            float u = Mathf.Clamp01(uv.x) - 0.5f, v = Mathf.Clamp01(uv.y) - 0.5f;
+            float inner = 1f - 2f * MapMargin;
+            return new Vector2(c.x + (cx + u * inner - view.x) * S, c.y + (cy + v * inner - view.y) * S);
         }
 
-        // round eyepiece texture: night sky, faint stars, dark soft edge
+        // sky map texture (4 cells, night sky, faint stars) + a separate round mask for the eyepiece (vignette, soft edge, brass rim)
         void Build()
         {
             if (sky != null) return;
-            const int N = 512;
+            const int N = 1024;
             sky = new Texture2D(N, N, TextureFormat.RGBA32, false) { wrapMode = TextureWrapMode.Clamp, filterMode = FilterMode.Bilinear };
             var px = new Color[N * N];
+            var mid = new Color(0.035f, 0.05f, 0.11f);
+            var rim = new Color(0.012f, 0.017f, 0.04f);
             for (int y = 0; y < N; y++)
             for (int x = 0; x < N; x++)
             {
-                float dx = (x + 0.5f) / N * 2f - 1f, dy = (y + 0.5f) / N * 2f - 1f;
-                float r = Mathf.Sqrt(dx * dx + dy * dy);
-                var col = Color.Lerp(new Color(0.035f, 0.05f, 0.11f), new Color(0.005f, 0.008f, 0.02f), Mathf.Clamp01(r));
-                float edge = Mathf.Clamp01((0.98f - r) / 0.06f);
-                col *= Mathf.Lerp(0.25f, 1f, Mathf.SmoothStep(0f, 1f, Mathf.Clamp01((1f - r) / 0.35f)));
-                col.a = edge;
-                // thin brass ring at the rim
-                if (r > 0.955f && r < 0.985f) col = Color.Lerp(col, new Color(0.35f, 0.26f, 0.12f, 1f), 0.6f);
-                px[y * N + x] = col;
+                float wx = (x + 0.5f) / N * 2f - 1f, wy = (y + 0.5f) / N * 2f - 1f;
+                float dx = wx - (wx < 0f ? -0.5f : 0.5f), dy = wy - (wy < 0f ? -0.5f : 0.5f);   // distance to the cell centre: cells fade darker at their seams
+                px[y * N + x] = Color.Lerp(mid, rim, Mathf.Clamp01(Mathf.Sqrt(dx * dx + dy * dy) / 0.7f));
             }
-            var rnd = new System.Random(seed);
-            for (int i = 0; i < backgroundStars; i++)
+
+            const int M = 512;
+            mask = new Texture2D(M, M, TextureFormat.RGBA32, false) { wrapMode = TextureWrapMode.Clamp, filterMode = FilterMode.Bilinear };
+            var mp = new Color[M * M];
+            for (int y = 0; y < M; y++)
+            for (int x = 0; x < M; x++)
             {
-                float ang = (float)rnd.NextDouble() * Mathf.PI * 2f, rad = Mathf.Sqrt((float)rnd.NextDouble()) * 0.93f;
-                int sx = Mathf.RoundToInt((Mathf.Cos(ang) * rad * 0.5f + 0.5f) * (N - 1)), sy = Mathf.RoundToInt((Mathf.Sin(ang) * rad * 0.5f + 0.5f) * (N - 1));
+                float dx = (x + 0.5f) / M * 2f - 1f, dy = (y + 0.5f) / M * 2f - 1f;
+                float r = Mathf.Sqrt(dx * dx + dy * dy);
+                float vignette = 1f - Mathf.Lerp(0.25f, 1f, Mathf.SmoothStep(0f, 1f, Mathf.Clamp01((1f - r) / 0.35f)));
+                float edge = 1f - Mathf.Clamp01((0.98f - r) / 0.06f);
+                var col = new Color(0f, 0f, 0f, Mathf.Max(vignette, edge));
+                // thin brass ring at the rim
+                if (r > 0.955f && r < 0.985f) col = new Color(0.35f, 0.26f, 0.12f, Mathf.Max(col.a, 0.55f));
+                mp[y * M + x] = col;
+            }
+            mask.SetPixels(mp);
+            mask.Apply();
+
+            var rnd = new System.Random(seed);
+            int count = Mathf.RoundToInt(backgroundStars * 4f / 0.68f);   // same density as before: backgroundStars per eyepiece view (a view covers ~0.68 of one cell)
+            for (int i = 0; i < count; i++)
+            {
+                int sx = rnd.Next(0, N), sy = rnd.Next(0, N);
                 float b = 0.15f + (float)Math.Pow(rnd.NextDouble(), 3) * 0.6f;
                 var tint = Color.Lerp(new Color(0.75f, 0.82f, 1f), new Color(1f, 0.9f, 0.75f), (float)rnd.NextDouble());
                 int idx = sy * N + sx;
@@ -273,6 +308,7 @@ namespace LGH
         {
             if (sky != null) Destroy(sky);
             if (glow != null) Destroy(glow);
+            if (mask != null) Destroy(mask);
         }
 
         static StarQuadrant[] DefaultQuadrants()

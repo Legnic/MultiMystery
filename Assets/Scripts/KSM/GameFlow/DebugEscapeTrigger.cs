@@ -17,6 +17,8 @@ namespace CoopDemo
         int progress;
         float lastKeyTime = -999f;
 
+        // 치트라서 에디터/개발 빌드에서만 동작한다 (일반 빌드에서는 컴포넌트만 남고 아무것도 안 함).
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
         void Update()
         {
             var sync = GameFlowSync.Instance;
@@ -50,5 +52,6 @@ namespace CoopDemo
                 break;
             }
         }
+#endif
     }
 }
